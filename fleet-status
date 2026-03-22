@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""fleet-status — Zero-inference observability for OpenClaw agent fleets."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+# ANSI colors
+class C:
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    MAGENTA = "\033[35m"
+    CYAN = "\033[36m"
+    WHITE = "\033[37m"
+    RESET = "\033[0m"
+
+    @classmethod
+    def disable(cls):
+        for attr in ["BOLD", "DIM", "RED", "GREEN", "YELLOW", "BLUE", "MAGENTA", "CYAN", "WHITE", "RESET"]:
+            setattr(cls, attr, "")
+
+
+def rel_time(epoch_ms, now_ms):
+    """Convert epoch ms to relative time string."""
+    if not epoch_ms:
+        return "never"
+    diff = (now_ms - epoch_ms) / 1000
+    if diff < 0:
+        return "future"
+    if diff < 60:
+        return "<1m ago"
+    if diff < 3600:
+        m = int(diff / 60)
+        return f"{m}m ago"
+    if diff < 86400:
+        h = int(diff / 3600)
+        return f"{h}h ago"
+    d = int(diff / 86400)
+    return f"{d}d ago"
+
+
+def fmt_time(epoch_ms, tz_offset=10):
+    """Format epoch ms as HH:MM local time."""
+    if not epoch_ms:
+        return "—"
+    dt = datetime.fromtimestamp(epoch_ms / 1000, tz=timezone(timedelta(hours=tz_offset)))
+    return dt.strftime("%H:%M")
+
+
+def state_color(state):
+    if state == "running":
+        return C.GREEN
+    if state == "error" or state == "stuck":
+        return C.RED
+    if state == "done":
+        return C.DIM
+    return C.YELLOW
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def discover_agents(base_dir):
+    """Find all agents by scanning for sessions.json files."""
+    agents = {}
+    agents_dir = base_dir / "agents"
+    if not agents_dir.exists():
+        return agents
+    for agent_path in sorted(agents_dir.iterdir()):
+        if not agent_path.is_dir():
+            continue
+        sessions_file = agent_path / "sessions" / "sessions.json"
+        if sessions_file.exists():
+            name = agent_path.name
+            sessions = load_json(sessions_file)
+            if not sessions:
+                continue
+            agents[name] = {
+                "name": name,
+                "sessions_file": sessions_file,
+                "sessions": sessions,
+            }
+    return agents
+
+
+def parse_session_key(key):
+    """Extract info from session key like agent:builder:discord:channel:123456."""
+    parts = key.split(":")
+    info = {"agent": parts[1] if len(parts) > 1 else "unknown", "type": "unknown", "context": ""}
+    if len(parts) >= 3:
+        info["type"] = parts[2]
+    if info["type"] == "discord" and len(parts) >= 5:
+        info["context"] = parts[4]
+    elif info["type"] == "subagent" and len(parts) >= 4:
+        info["context"] = parts[3][:8]
+    elif info["type"] == "cron" and len(parts) >= 4:
+        info["context"] = parts[3][:8]
+    return info
+
+
+def get_session_display(key, session):
+    """Get a human-readable name for a session."""
+    label = session.get("label", "")
+    if label:
+        return label
+    info = parse_session_key(key)
+    if info["type"] == "discord":
+        return f"discord:{info['context']}"
+    if info["type"] == "subagent":
+        return f"subagent:{info['context']}"
+    if info["type"] == "cron":
+        return f"cron:{info['context']}"
+    if info["type"] == "main":
+        return "main"
+    return key.split(":", 2)[-1] if len(key.split(":")) > 2 else key
+
+
+def get_session_state(session, now_ms):
+    """Determine session state from data."""
+    status = session.get("status", "")
+    if status == "running":
+        return "running"
+    if status == "done":
+        return "done"
+    if session.get("abortedLastRun"):
+        return "aborted"
+    updated = session.get("updatedAt", 0)
+    if updated and (now_ms - updated) > 1800000:  # 30 min
+        return "idle"
+    if updated:
+        return "idle"
+    return "unknown"
+
+
+def parse_errors(log_path, hours=1, now=None):
+    """Parse gateway error log for recent errors."""
+    errors = []
+    if not log_path.exists():
+        return errors
+    if now is None:
+        now = datetime.now(timezone(timedelta(hours=10)))
+    cutoff = now - timedelta(hours=hours)
+
+    patterns = [
+        (re.compile(r"lane task error.*lane=session:agent:(\w+):.*?:(\d+)\s.*?error=\"(.+?)\""), "timeout"),
+        (re.compile(r"lane task error.*lane=session:agent:(\w+):.*?error=\"(.+?)\""), "error"),
+        (re.compile(r"context-overflow-diag.*sessionKey=agent:(\w+):.*?error=(.+)$"), "overflow"),
+    ]
+
+    try:
+        with open(log_path) as f:
+            for line in f:
+                # Extract timestamp
+                ts_match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line)
+                if not ts_match:
+                    continue
+                try:
+                    # Parse with timezone offset from log
+                    tz_match = re.search(r"([+-]\d{2}:\d{2})", line[:35])
+                    tz_str = tz_match.group(1) if tz_match else "+10:00"
+                    h, m = int(tz_str[:3]), int(tz_str[0] + tz_str[4:])
+                    tz = timezone(timedelta(hours=h, minutes=m))
+                    ts = datetime.strptime(ts_match.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=tz)
+                except (ValueError, AttributeError):
+                    continue
+
+                if ts < cutoff:
+                    continue
+
+                for pattern, err_type in patterns:
+                    m = pattern.search(line)
+                    if m:
+                        groups = m.groups()
+                        agent = groups[0]
+                        error_msg = groups[-1]
+                        # Try to extract channel/context
+                        chan_match = re.search(r"channel:(\d+)", line)
+                        context = chan_match.group(1) if chan_match else ""
+                        errors.append({
+                            "time": ts.strftime("%H:%M"),
+                            "agent": agent,
+                            "context": context,
+                            "error": error_msg.strip(),
+                            "type": err_type,
+                            "timestamp": ts,
+                        })
+                        break
+    except (FileNotFoundError, PermissionError):
+        pass
+    return errors
+
+
+def detect_timeout_loops(errors):
+    """Find sessions with 3+ consecutive timeouts."""
+    loops = {}
+    for e in errors:
+        if "timed out" not in e.get("error", "").lower() and "timeout" not in e.get("type", ""):
+            continue
+        key = f"{e['agent']}/{e['context']}"
+        if key not in loops:
+            loops[key] = {"count": 0, "first": e["time"], "last": e["time"], "agent": e["agent"]}
+        loops[key]["count"] += 1
+        loops[key]["last"] = e["time"]
+    return {k: v for k, v in loops.items() if v["count"] >= 3}
+
+
+def build_session_tree(agents, now_ms, agent_filter=None):
+    """Build a tree of agent -> sessions -> child sessions."""
+    tree = {}
+    all_sessions = {}
+
+    for agent_name, agent_data in agents.items():
+        if agent_filter and agent_name not in agent_filter:
+            continue
+        sessions = agent_data.get("sessions", {})
+        agent_info = {
+            "name": agent_name,
+            "sessions": [],
+            "state": "idle",
+            "last_active": 0,
+            "model": "unknown",
+            "running_count": 0,
+        }
+
+        for key, session in sessions.items():
+            info = parse_session_key(key)
+            if info["agent"] != agent_name:
+                continue
+            # Skip individual cron run entries (keep parent cron session only)
+            if ":cron:" in key and ":run:" in key:
+                continue
+            state = get_session_state(session, now_ms)
+            updated = session.get("updatedAt", 0)
+
+            sess_info = {
+                "key": key,
+                "display": get_session_display(key, session),
+                "state": state,
+                "model": session.get("model", "?"),
+                "updated": updated,
+                "updated_rel": rel_time(updated, now_ms),
+                "updated_fmt": fmt_time(updated),
+                "children": session.get("childSessions", []),
+                "type": info["type"],
+                "label": session.get("label", ""),
+                "cost": session.get("estimatedCostUsd", 0),
+                "tokens": session.get("totalTokens", 0),
+            }
+
+            if state == "running":
+                agent_info["running_count"] += 1
+            if updated > agent_info["last_active"]:
+                agent_info["last_active"] = updated
+                agent_info["model"] = session.get("model", agent_info["model"])
+
+            agent_info["sessions"].append(sess_info)
+            all_sessions[key] = sess_info
+
+        if agent_info["running_count"] > 0:
+            agent_info["state"] = "running"
+
+        # Sort sessions by updatedAt desc
+        agent_info["sessions"].sort(key=lambda s: s.get("updated", 0), reverse=True)
+        tree[agent_name] = agent_info
+
+    return tree, all_sessions
+
+
+def print_status(tree, all_sessions, errors, timeout_loops, now_ms, args):
+    tz_offset = 10
+    now_dt = datetime.fromtimestamp(now_ms / 1000, tz=timezone(timedelta(hours=tz_offset)))
+    now_str = now_dt.strftime("%H:%M %Z (%a %d %b %Y)")
+
+    print(f"\n{C.BOLD}🔍 Fleet Status — {now_str}{C.RESET}")
+    print(f"{C.DIM}{'━' * 60}{C.RESET}")
+
+    if not args.errors_only:
+        # Agent overview
+        print(f"\n{C.BOLD}{'AGENT':<14} {'STATE':<10} {'LAST ACTIVE':<14} {'MODEL':<20} {'SESSIONS'}{C.RESET}")
+        for name in sorted(tree.keys()):
+            agent = tree[name]
+            state = agent["state"]
+            color = state_color(state)
+            # Count only sessions active in last 24h
+            day_ms = 86400000
+            sess_count = len([s for s in agent["sessions"] if s["type"] != "subagent" and s.get("updated", 0) > now_ms - day_ms])
+            model = agent["model"]
+            # Shorten model names
+            model = model.replace("claude-opus-4-6", "opus").replace("claude-sonnet-4-6", "sonnet")
+            model = model.replace("zai/glm-5-turbo", "glm-5-turbo").replace("openai-codex/gpt-5.4", "codex")
+            last = rel_time(agent["last_active"], now_ms)
+            print(f"  {C.BOLD}{name:<12}{C.RESET} {color}{state:<10}{C.RESET} {last:<14} {C.DIM}{model:<20}{C.RESET} {sess_count}")
+
+        # Active/recent sessions with children
+        active = []
+        seen_keys = set()
+        for name in sorted(tree.keys()):
+            for sess in tree[name]["sessions"]:
+                if sess["key"] in seen_keys:
+                    continue
+                if sess["state"] == "running" or (sess["updated"] and (now_ms - sess["updated"]) < 600000):
+                    active.append((name, sess))
+                    seen_keys.add(sess["key"])
+
+        if active:
+            print(f"\n{C.BOLD}📋 Recent Sessions (last 10m){C.RESET}")
+            for agent_name, sess in active:
+                state = sess["state"]
+                color = state_color(state)
+                display = sess["display"]
+                if len(display) > 45:
+                    display = display[:42] + "..."
+                model = sess["model"].replace("claude-opus-4-6", "opus").replace("claude-sonnet-4-6", "sonnet")
+                model = model.replace("zai/glm-5-turbo", "glm-5-turbo")
+                cost_str = f"${sess['cost']:.2f}" if sess["cost"] > 0.01 else ""
+                print(f"  {C.CYAN}{agent_name}{C.RESET}/{display:<45} {color}{state:<8}{C.RESET} {C.DIM}{model:<16}{C.RESET} {sess['updated_fmt']}  {cost_str}")
+
+                # Show children
+                for child_key in sess.get("children", []):
+                    child = all_sessions.get(child_key)
+                    if child:
+                        child_state = child["state"]
+                        child_color = state_color(child_state)
+                        child_display = child.get("label") or child["display"]
+                        child_model = child["model"].replace("claude-sonnet-4-6", "sonnet").replace("openai-codex/gpt-5.4", "codex")
+                        print(f"    └─ {child_display:<43} {child_color}{child_state:<8}{C.RESET} {C.DIM}{child_model:<16}{C.RESET} {child['updated_fmt']}")
+
+    # Errors
+    if errors:
+        print(f"\n{C.BOLD}{C.RED}⚠️  Errors (last {args.hours}h){C.RESET}")
+        # Deduplicate similar errors, show count
+        seen = {}
+        for e in errors:
+            err_short = e["error"][:80]
+            key = f"{e['agent']}:{e['context']}:{err_short}"
+            if key not in seen:
+                seen[key] = {**e, "count": 1}
+            else:
+                seen[key]["count"] += 1
+                seen[key]["last"] = e["time"]
+
+        for key, e in seen.items():
+            count_str = f" (×{e['count']})" if e["count"] > 1 else ""
+            ctx = e["context"][:12] if e["context"] else ""
+            err_display = e["error"][:60]
+            print(f"  {C.DIM}{e['time']}{C.RESET}  {C.YELLOW}{e['agent']:<10}{C.RESET} {ctx:<14} {C.RED}{err_display}{count_str}{C.RESET}")
+
+    # Timeout loops
+    if timeout_loops:
+        print(f"\n{C.BOLD}{C.RED}🔄 Timeout Loops (3+ consecutive){C.RESET}")
+        for key, loop in timeout_loops.items():
+            print(f"  {C.RED}{key} — {loop['count']} timeouts ({loop['first']}–{loop['last']}) ⚠️ STUCK{C.RESET}")
+
+    if not errors and not timeout_loops:
+        print(f"\n{C.GREEN}✅ No errors in the last {args.hours}h{C.RESET}")
+
+    print()
+
+
+def output_json(tree, all_sessions, errors, timeout_loops, now_ms):
+    data = {
+        "timestamp": now_ms,
+        "agents": {},
+        "errors": errors,
+        "timeout_loops": timeout_loops,
+    }
+    for name, agent in tree.items():
+        data["agents"][name] = {
+            "state": agent["state"],
+            "last_active": agent["last_active"],
+            "model": agent["model"],
+            "session_count": len(agent["sessions"]),
+            "running": agent["running_count"],
+            "sessions": [
+                {
+                    "key": s["key"],
+                    "display": s["display"],
+                    "state": s["state"],
+                    "model": s["model"],
+                    "updated": s["updated"],
+                    "children": s["children"],
+                    "cost": s["cost"],
+                    "tokens": s["tokens"],
+                }
+                for s in agent["sessions"]
+            ],
+        }
+    print(json.dumps(data, indent=2, default=str))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Zero-inference observability for OpenClaw agent fleets")
+    parser.add_argument("--hours", type=float, default=1, help="How far back to scan logs (default: 1)")
+    parser.add_argument("--json", action="store_true", help="Output as JSON")
+    parser.add_argument("--agents", type=str, help="Comma-separated agent filter")
+    parser.add_argument("--errors-only", action="store_true", help="Only show errors")
+    parser.add_argument("--watch", nargs="?", const=5, type=int, help="Refresh every N seconds (default: 5)")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    parser.add_argument("--base", type=str, default=os.path.expanduser("~/.openclaw"), help="OpenClaw base dir")
+    args = parser.parse_args()
+
+    if args.no_color or not sys.stdout.isatty():
+        C.disable()
+
+    agent_filter = set(args.agents.split(",")) if args.agents else None
+    base = Path(args.base)
+
+    def run_once():
+        now_ms = int(time.time() * 1000)
+        agents = discover_agents(base)
+        tree, all_sessions = build_session_tree(agents, now_ms, agent_filter)
+        errors = parse_errors(base / "logs" / "gateway.err.log", hours=args.hours)
+        timeout_loops = detect_timeout_loops(errors)
+
+        if args.json:
+            output_json(tree, all_sessions, errors, timeout_loops, now_ms)
+        else:
+            print_status(tree, all_sessions, errors, timeout_loops, now_ms, args)
+
+    if args.watch:
+        try:
+            while True:
+                os.system("clear")
+                run_once()
+                print(f"{C.DIM}Refreshing every {args.watch}s — Ctrl+C to stop{C.RESET}")
+                time.sleep(args.watch)
+        except KeyboardInterrupt:
+            print()
+    else:
+        run_once()
+
+
+if __name__ == "__main__":
+    main()
